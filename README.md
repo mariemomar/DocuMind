@@ -1,0 +1,2 @@
+# DocumMind
+A multimodal Retrieval-Augmented Generation (RAG) system for intelligent document understanding and question answering. Extracts and retrieves information from PDFs, including text, tables, charts, diagrams, and images, using Docling, ColPali, visual embeddings, and vision-language models, with comprehensive RAG evaluation.
