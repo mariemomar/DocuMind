@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "colpali-engine>=0.3.18",
     "docling>=2.159.1",
+    "fastapi>=0.168.2",
     "fastembed>=0.10.0",
     "groq>=1.7.0",
     "pandas>=3.1.2",

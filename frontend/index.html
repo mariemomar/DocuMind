@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Multimodal RAG</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 920px; margin: 2rem auto; padding: 0 1rem; background: #0b1120; color: #e2e8f0; }
+    .panel { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1.2rem; margin-bottom: 1.2rem; }
+    button { background: #2563eb; color: #fff; border: none; padding: 0.5rem 0.9rem; border-radius: 6px; cursor: pointer; }
+    input { padding: 0.5rem; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; width: 65%; }
+    pre { background: #0f172a; padding: 0.8rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+    .imgs { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.75rem; }
+    .imgs img { max-width: 260px; border-radius: 6px; border: 1px solid #475569; }
+    .meta { color: #94a3b8; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h2>Multimodal RAG — Docling + ColPali + Groq</h2>
+
+  <div class="panel">
+    <h3>1. Ingest PDF (Stored in PostgreSQL & Qdrant)</h3>
+    <input type="file" id="pdfFile" accept="application/pdf" />
+    <button onclick="ingest()">Upload & Index</button>
+    <p id="ingestStatus" class="meta">Idle</p>
+  </div>
+
+  <div class="panel">
+    <h3>2. Ask Questions</h3>
+    <input type="text" id="qInput" placeholder="Ask about text, tables, charts, or diagrams..." />
+    <button onclick="queryRag()">Query</button>
+    <div id="answerOut" style="white-space: pre-wrap; margin-top: 0.8rem;"></div>
+    <div id="imgOut" class="imgs"></div>
+    <pre id="srcOut"></pre>
+  </div>
+
+  <div class="panel">
+    <h3>3. Evaluate RAG (Text, Table, Chart, Diagram)</h3>
+    <button onclick="runEval()">Run Evaluation Suite</button>
+    <pre id="evalOut">No evaluation run yet.</pre>
+  </div>
+
+  <script>
+    let activeDocId = null;
+
+    async function ingest() {
+      const f = document.getElementById("pdfFile").files[0];
+      if (!f) return alert("Select a PDF.");
+      const fd = new FormData();
+      fd.append("file", f);
+      const res = await fetch("/api/ingest", { method: "POST", body: fd });
+      const data = await res.json();
+      activeDocId = data.document_id;
+      document.getElementById("ingestStatus").textContent = `Doc ${activeDocId}: ${data.status}`;
+      const timer = setInterval(async () => {
+        const r = await fetch(`/api/documents/${activeDocId}`);
+        const st = await r.json();
+        document.getElementById("ingestStatus").textContent =
+          `Doc ${activeDocId}: ${st.status} (elements: ${st.element_count ?? 0})`;
+        if (st.status === "completed" || st.status === "failed") clearInterval(timer);
+      }, 2000);
+    }
+
+    async function queryRag() {
+      const question = document.getElementById("qInput").value.trim();
+      if (!question) return;
+      document.getElementById("answerOut").textContent = "Retrieving and generating...";
+      document.getElementById("imgOut").innerHTML = "";
+      const res = await fetch("/api/query", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question, document_id: activeDocId, top_k: 6 })
+      });
+      const data = await res.json();
+      document.getElementById("answerOut").textContent = data.answer;
+      for (const u of (data.images || [])) {
+        const img = document.createElement("img");
+        img.src = u;
+        document.getElementById("imgOut").appendChild(img);
+      }
+      document.getElementById("srcOut").textContent = JSON.stringify(data.sources, null, 2);
+    }
+
+    async function runEval() {
+      document.getElementById("evalOut").textContent = "Running evaluation across modalities...";
+      const res = await fetch("/api/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dataset_path: "eval/sample_dataset.jsonl", top_k: 5 })
+      });
+      const data = await res.json();
+      document.getElementById("evalOut").textContent = JSON.stringify(data.summary, null, 2);
+    }
+  </script>
+</body>
+</html>
