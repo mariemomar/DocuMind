@@ -8,7 +8,9 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "colpali-engine>=0.3.18",
     "docling>=2.159.1",
+    "fastembed>=0.10.0",
     "groq>=1.7.0",
     "pandas>=3.1.2",
     "pillow>=13.0.0",
