@@ -1,0 +1,243 @@
+import uuid
+from pathlib import Path
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from qdrant_client import models
+from sqlalchemy.orm import Session
+from src.documind.db.models import Base, Document, DocumentElement, EvalRun, ImageAsset
+from src.documind.db.session import SessionLocal, engine
+# from src.documind.evaluation.dataset import load_eval_cases
+# from src.documind.evaluation.evaluator import evaluate_suite
+from src.documind.generation.vlm_generator import generate_multimodal_answer
+from src.documind.ingestion.colpali_indexer import embed_page_images, embed_texts
+from src.documind.ingestion.docling_parser import parse_pdf_bytes
+from src.documind.ingestion.vlm_captioner import describe_diagram_bytes
+from src.documind.retrieval.hybrid_retriever import retrieve_multimodal
+from src.documind.retrieval.qdrant_store import COLLECTION_NAME, ensure_collection, get_qdrant
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="Multimodal RAG (Docling + ColPali + Groq)")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+class QueryRequest(BaseModel):
+    question: str
+    document_id: str | None = None
+    top_k: int = 6
+
+
+class EvalRequest(BaseModel):
+    dataset_path: str = "eval/sample_dataset.jsonl"
+    top_k: int = 5
+
+
+@app.on_event("startup")
+def on_startup():
+    ensure_collection()
+
+
+def process_document_job(doc_id: uuid.UUID) -> None:
+    db = SessionLocal()
+    qdrant = get_qdrant()
+    try:
+        doc = db.query(Document).filter(Document.id == doc_id).first()
+        if not doc:
+            return
+        doc.status = "processing"
+        db.commit()
+
+        parsed = parse_pdf_bytes(doc.pdf_bytes, doc.filename)
+        items = parsed["items"]
+        page_images: dict[int, bytes] = parsed["page_images"]
+
+        # 1. Store full-page images in Postgres & compute ColPali vectors per page
+        page_nums = sorted(page_images.keys())
+        page_png_list = [page_images[p] for p in page_nums]
+        colpali_matrices = embed_page_images(page_png_list)
+
+        page_asset_map: dict[int, ImageAsset] = {}
+        qdrant_points: list[models.PointStruct] = []
+
+        for page_no, png_bytes, patch_matrix in zip(page_nums, page_png_list, colpali_matrices):
+            page_asset = ImageAsset(
+                document_id=doc.id,
+                page_number=page_no,
+                asset_type="full_page",
+                mime_type="image/png",
+                image_bytes=png_bytes,
+            )
+            db.add(page_asset)
+            db.flush()
+            page_asset_map[page_no] = page_asset
+
+            point_id = str(uuid.uuid4())
+            el = DocumentElement(
+                document_id=doc.id,
+                qdrant_point_id=point_id,
+                page_number=page_no,
+                element_type="page_visual",
+                content=f"Full page visual snapshot (Page {page_no})",
+                image_asset_id=page_asset.id,
+            )
+            db.add(el)
+            qdrant_points.append(
+                models.PointStruct(
+                    id=point_id,
+                    vector={"colpali": patch_matrix},
+                    payload={
+                        "document_id": str(doc.id),
+                        "page_number": page_no,
+                        "element_type": "page_visual",
+                    },
+                )
+            )
+
+        # 2. Caption diagrams via Groq VLM, save diagram crops in Postgres, prepare dense text points
+        text_candidates = []
+        for it in items:
+            asset_obj = None
+            if it["element_type"] == "diagram" and it["image_bytes"]:
+                it["content"] = describe_diagram_bytes(it["image_bytes"])
+                asset_obj = ImageAsset(
+                    document_id=doc.id,
+                    page_number=it["page_number"],
+                    asset_type="diagram",
+                    mime_type="image/png",
+                    image_bytes=it["image_bytes"],
+                )
+                db.add(asset_obj)
+                db.flush()
+
+            point_id = str(uuid.uuid4())
+            el = DocumentElement(
+                document_id=doc.id,
+                qdrant_point_id=point_id,
+                page_number=it["page_number"],
+                element_type=it["element_type"],
+                content=it["content"],
+                raw_table_json=it["raw_table_json"],
+                bbox=it["bbox"],
+                image_asset_id=asset_obj.id if asset_obj else None,
+            )
+            db.add(el)
+            text_candidates.append((point_id, el))
+
+        dense_vectors = embed_texts([el.content for _, el in text_candidates])
+        for (point_id, el), vec in zip(text_candidates, dense_vectors):
+            qdrant_points.append(
+                models.PointStruct(
+                    id=point_id,
+                    vector={"text": vec},
+                    payload={
+                        "document_id": str(doc.id),
+                        "page_number": el.page_number,
+                        "element_type": el.element_type,
+                    },
+                )
+            )
+
+        if qdrant_points:
+            qdrant.upsert(collection_name=COLLECTION_NAME, points=qdrant_points, batch_size=16)
+
+        doc.status = "completed"
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        doc = db.query(Document).filter(Document.id == doc_id).first()
+        if doc:
+            doc.status = "failed"
+            doc.error_message = str(exc)
+            db.commit()
+    finally:
+        db.close()
+
+
+@app.post("/api/ingest")
+async def ingest_pdf(background_tasks: BackgroundTasks, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    pdf_bytes = await file.read()
+    doc = Document(filename=file.filename, pdf_bytes=pdf_bytes, status="queued")
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+    background_tasks.add_task(process_document_job, doc.id)
+    return {"document_id": str(doc.id), "status": doc.status}
+
+
+@app.get("/api/documents/{doc_id}")
+def get_document(doc_id: uuid.UUID, db: Session = Depends(get_db)):
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {
+        "document_id": str(doc.id),
+        "filename": doc.filename,
+        "status": doc.status,
+        "error_message": doc.error_message,
+        "element_count": len(doc.elements),
+    }
+
+
+@app.get("/api/assets/{asset_id}")
+def get_image_asset(asset_id: uuid.UUID, db: Session = Depends(get_db)):
+    asset = db.query(ImageAsset).filter(ImageAsset.id == asset_id).first()
+    if not asset:
+        raise HTTPException(status_code=404, detail="Image asset not found.")
+    return Response(content=asset.image_bytes, media_type=asset.mime_type)
+
+
+@app.post("/api/query")
+def query_endpoint(req: QueryRequest, db: Session = Depends(get_db)):
+    retrieval = retrieve_multimodal(
+        db=db,
+        question=req.question,
+        document_id=req.document_id,
+        top_k=req.top_k,
+    )
+    answer, image_urls = generate_multimodal_answer(
+        db=db,
+        question=req.question,
+        elements=retrieval["elements"],
+        image_asset_ids=retrieval["image_asset_ids"],
+    )
+    sources = [
+        {
+            "page_number": el.page_number,
+            "element_type": el.element_type,
+            "preview": el.content[:300],
+            "has_table_json": el.raw_table_json is not None,
+        }
+        for el in retrieval["elements"]
+    ]
+    return {"answer": answer, "images": image_urls, "sources": sources}
+
+
+# @app.post("/api/evaluate")
+# def run_evaluation(req: EvalRequest, db: Session = Depends(get_db)):
+#     path = Path(req.dataset_path)
+#     if not path.exists():
+#         raise HTTPException(status_code=400, detail=f"Dataset not found: {req.dataset_path}")
+#     cases = load_eval_cases(path)
+#     report = evaluate_suite(db=db, cases=cases, top_k=req.top_k)
+#     run = EvalRun(summary=report["summary"], results=report["results"])
+#     db.add(run)
+#     db.commit()
+#     db.refresh(run)
+#     return {"run_id": str(run.id), **report}
+
+
+@app.get("/")
+def serve_ui():
+    return FileResponse("frontend/index.html")
