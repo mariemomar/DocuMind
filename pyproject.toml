@@ -18,6 +18,7 @@ dependencies = [
     "psycopg2>=2.9.13",
     "pydantic>=2.14.4",
     "pypdfium2>=5.15.2",
+    "python-multipart>=0.0.37",
     "qdrant-client>=1.20.1",
     "sqlalchemy>=2.1.10",
     "uvicorn>=0.58.0",
