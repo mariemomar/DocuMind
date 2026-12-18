@@ -1,6 +1,9 @@
 import os
 from qdrant_client import QdrantClient, models
 
+from src.documind.config import get_settings
+
+settings = get_settings()
 COLLECTION_NAME = "multimodal_rag"
 TEXT_DIM = 384      # BAAI/bge-small-en-v1.5
 COLPALI_DIM = 128   # ColQwen2.5 patch embedding dim
@@ -11,7 +14,7 @@ _qdrant = None
 def get_qdrant() -> QdrantClient:
     global _qdrant
     if _qdrant is None:
-        url = os.getenv("QDRANT_URL", "http://localhost:6333")
+        url = settings.QDRANT_URL
         _qdrant = QdrantClient(url=url)
     return _qdrant
 
