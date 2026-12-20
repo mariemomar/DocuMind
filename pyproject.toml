@@ -8,16 +8,15 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "colpali-engine>=0.3.18",
-    "docling>=2.159.1",
     "fastapi>=0.168.2",
-    "fastembed>=0.10.0",
     "groq>=1.7.0",
     "pandas>=3.1.2",
     "pillow>=13.0.0",
     "psycopg2>=2.9.13",
     "pydantic>=2.14.4",
-    "pypdfium2>=5.15.2",
+    "pymupdf>=1.26.0",
+    "sentence-transformers>=5.0.0",
+    "pydantic-settings>=2.0.0",
     "python-multipart>=0.0.37",
     "qdrant-client>=1.20.1",
     "sqlalchemy>=2.1.10",

@@ -11,8 +11,8 @@ from src.documind.db.session import SessionLocal, engine
 # from src.documind.evaluation.dataset import load_eval_cases
 # from src.documind.evaluation.evaluator import evaluate_suite
 from src.documind.generation.vlm_generator import generate_multimodal_answer
-from src.documind.ingestion.colpali_indexer import embed_page_images, embed_texts
-from src.documind.ingestion.docling_parser import parse_pdf_bytes
+from documind.ingestion.embed_text import embed_texts
+from documind.ingestion.pdf_parser import parse_pdf_bytes
 from src.documind.ingestion.vlm_captioner import describe_diagram_bytes
 from src.documind.retrieval.hybrid_retriever import retrieve_multimodal
 from src.documind.retrieval.qdrant_store import COLLECTION_NAME, ensure_collection, get_qdrant
@@ -61,15 +61,13 @@ def process_document_job(doc_id: uuid.UUID) -> None:
         items = parsed["items"]
         page_images: dict[int, bytes] = parsed["page_images"]
 
-        # 1. Store full-page images in Postgres & compute ColPali vectors per page
+        # Store page renders for visual context; searchable vectors index extracted content.
         page_nums = sorted(page_images.keys())
         page_png_list = [page_images[p] for p in page_nums]
-        colpali_matrices = embed_page_images(page_png_list)
 
-        page_asset_map: dict[int, ImageAsset] = {}
         qdrant_points: list[models.PointStruct] = []
 
-        for page_no, png_bytes, patch_matrix in zip(page_nums, page_png_list, colpali_matrices):
+        for page_no, png_bytes in zip(page_nums, page_png_list):
             page_asset = ImageAsset(
                 document_id=doc.id,
                 page_number=page_no,
@@ -79,36 +77,22 @@ def process_document_job(doc_id: uuid.UUID) -> None:
             )
             db.add(page_asset)
             db.flush()
-            page_asset_map[page_no] = page_asset
 
-            point_id = str(uuid.uuid4())
-            el = DocumentElement(
-                document_id=doc.id,
-                qdrant_point_id=point_id,
-                page_number=page_no,
-                element_type="page_visual",
-                content=f"Full page visual snapshot (Page {page_no})",
-                image_asset_id=page_asset.id,
-            )
-            db.add(el)
-            qdrant_points.append(
-                models.PointStruct(
-                    id=point_id,
-                    vector={"colpali": patch_matrix},
-                    payload={
-                        "document_id": str(doc.id),
-                        "page_number": page_no,
-                        "element_type": "page_visual",
-                    },
-                )
-            )
-
-        # 2. Caption diagrams via Groq VLM, save diagram crops in Postgres, prepare dense text points
+        # Caption extracted figures and charts, then index their descriptions with text.
         text_candidates = []
         for it in items:
             asset_obj = None
             if it["element_type"] == "diagram" and it["image_bytes"]:
-                it["content"] = describe_diagram_bytes(it["image_bytes"])
+                try:
+                    it["content"] = describe_diagram_bytes(it["image_bytes"])
+                except Exception as caption_error:
+                    # Keep indexing the rest of the PDF when the vision service
+                    # is rate limited; retain the asset and a searchable fallback.
+                    it["content"] = (
+                        f"Figure or chart on page {it['page_number']}; "
+                        "visual description unavailable during ingestion."
+                    )
+                    print(f"Figure caption failed on page {it['page_number']}: {caption_error}")
                 asset_obj = ImageAsset(
                     document_id=doc.id,
                     page_number=it["page_number"],
@@ -148,7 +132,7 @@ def process_document_job(doc_id: uuid.UUID) -> None:
             )
 
         if qdrant_points:
-            qdrant.upsert(collection_name=COLLECTION_NAME, points=qdrant_points, batch_size=16)
+            qdrant.upsert(collection_name=COLLECTION_NAME, points=qdrant_points)
 
         doc.status = "completed"
         db.commit()
@@ -158,6 +142,7 @@ def process_document_job(doc_id: uuid.UUID) -> None:
         if doc:
             doc.status = "failed"
             doc.error_message = str(exc)
+            print(f"Error processing document {doc_id}: {exc}")
             db.commit()
     finally:
         db.close()
