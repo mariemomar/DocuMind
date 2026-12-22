@@ -8,10 +8,8 @@ from qdrant_client import models
 from sqlalchemy.orm import Session
 from src.documind.db.models import Base, Document, DocumentElement, EvalRun, ImageAsset
 from src.documind.db.session import SessionLocal, engine
-
-# from src.documind.evaluation.dataset import load_eval_cases
-# from src.documind.evaluation.evaluator import evaluate_suite
-
+from src.documind.evaluation.sample_loader import load_eval_cases
+from src.documind.evaluation.evaluator import evaluate_suite
 from src.documind.generation.vlm_generator import generate_multimodal_answer
 from documind.ingestion.embed_text import embed_texts
 from documind.ingestion.pdf_parser import parse_pdf_bytes
@@ -23,6 +21,8 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Multimodal RAG (Docling + ColPali + Groq)")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]  # adjust if main.py is shallower
 
 
 def get_db():
@@ -254,18 +254,26 @@ def query_endpoint(req: QueryRequest, db: Session = Depends(get_db)):
     return {"answer": answer, "images": image_urls, "sources": sources}
 
 
-# @app.post("/api/evaluate")
-# def run_evaluation(req: EvalRequest, db: Session = Depends(get_db)):
-#     path = Path(req.dataset_path)
-#     if not path.exists():
-#         raise HTTPException(status_code=400, detail=f"Dataset not found: {req.dataset_path}")
-#     cases = load_eval_cases(path)
-#     report = evaluate_suite(db=db, cases=cases, top_k=req.top_k)
-#     run = EvalRun(summary=report["summary"], results=report["results"])
-#     db.add(run)
-#     db.commit()
-#     db.refresh(run)
-#     return {"run_id": str(run.id), **report}
+def resolve_dataset_path(raw_path: str) -> Path:
+    candidate = Path(raw_path)
+    resolved = candidate.resolve() if candidate.is_absolute() else (PROJECT_ROOT / candidate).resolve()
+    # Guard against path traversal outside the project/eval directory
+    if PROJECT_ROOT not in resolved.parents and resolved != PROJECT_ROOT:
+        raise HTTPException(status_code=400, detail="Invalid dataset path.")
+    return resolved
+
+@app.post("/api/evaluate")
+def run_evaluation(req: EvalRequest, db: Session = Depends(get_db)):
+    path = resolve_dataset_path(req.dataset_path)
+    if not path.exists():
+        raise HTTPException(status_code=400, detail=f"Dataset not found: {req.dataset_path}")
+    cases = load_eval_cases(path)
+    report = evaluate_suite(db=db, cases=cases, top_k=req.top_k)
+    run = EvalRun(summary=report["summary"], results=report["results"])
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return {"run_id": str(run.id), **report}
 
 
 @app.get("/")

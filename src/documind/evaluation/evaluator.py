@@ -1,7 +1,7 @@
 import json
 from collections import defaultdict
 from sqlalchemy.orm import Session
-from src.documind.evaluation.dataset import EvalCase
+from src.documind.evaluation.sample_loader import EvalCase
 from src.documind.generation.vlm_generator import generate_multimodal_answer
 from src.documind.ingestion.vlm_captioner import get_groq_client
 from src.documind.retrieval.hybrid_retriever import retrieve_multimodal
