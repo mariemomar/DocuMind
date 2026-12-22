@@ -8,8 +8,10 @@ from qdrant_client import models
 from sqlalchemy.orm import Session
 from src.documind.db.models import Base, Document, DocumentElement, EvalRun, ImageAsset
 from src.documind.db.session import SessionLocal, engine
+
 # from src.documind.evaluation.dataset import load_eval_cases
 # from src.documind.evaluation.evaluator import evaluate_suite
+
 from src.documind.generation.vlm_generator import generate_multimodal_answer
 from documind.ingestion.embed_text import embed_texts
 from documind.ingestion.pdf_parser import parse_pdf_bytes
@@ -161,6 +163,22 @@ async def ingest_pdf(background_tasks: BackgroundTasks, file: UploadFile = File(
     return {"document_id": str(doc.id), "status": doc.status}
 
 
+@app.get("/api/documents")
+def list_documents(db: Session = Depends(get_db)):
+    docs = db.query(Document).order_by(Document.created_at.desc()).all()
+    return [
+        {
+            "document_id": str(doc.id),
+            "filename": doc.filename,
+            "status": doc.status,
+            "error_message": doc.error_message,
+            "element_count": len(doc.elements),
+            "created_at": doc.created_at.isoformat() if doc.created_at else None,
+        }
+        for doc in docs
+    ]
+
+
 @app.get("/api/documents/{doc_id}")
 def get_document(doc_id: uuid.UUID, db: Session = Depends(get_db)):
     doc = db.query(Document).filter(Document.id == doc_id).first()
@@ -173,6 +191,33 @@ def get_document(doc_id: uuid.UUID, db: Session = Depends(get_db)):
         "error_message": doc.error_message,
         "element_count": len(doc.elements),
     }
+
+
+@app.delete("/api/documents/{doc_id}")
+def delete_document(doc_id: uuid.UUID, db: Session = Depends(get_db)):
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    # Delete vectors first so a Qdrant failure does not leave a document that
+    # appears deleted while its content remains searchable.
+    try:
+        qdrant = get_qdrant()
+        qdrant.delete(
+            collection_name=COLLECTION_NAME,
+            points_selector=models.FilterSelector(
+                filter=models.Filter(
+                    must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc_id)))]
+                )
+            ),
+            wait=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not delete document vectors: {exc}") from exc
+
+    db.delete(doc)
+    db.commit()
+    return {"document_id": str(doc_id), "deleted": True}
 
 
 @app.get("/api/assets/{asset_id}")

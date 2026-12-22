@@ -12,6 +12,9 @@
     .imgs { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.75rem; }
     .imgs img { max-width: 260px; border-radius: 6px; border: 1px solid #475569; }
     .meta { color: #94a3b8; font-size: 0.9rem; }
+    .document-row { display: flex; align-items: center; gap: 0.7rem; padding: 0.65rem 0; border-bottom: 1px solid #334155; }
+    .document-row input { width: auto; }
+    .document-info { flex: 1; }
   </style>
 </head>
 <body>
@@ -22,6 +25,13 @@
     <input type="file" id="pdfFile" accept="application/pdf" />
     <button onclick="ingest()">Upload & Index</button>
     <p id="ingestStatus" class="meta">Idle</p>
+  </div>
+
+  <div class="panel">
+    <h3>Uploaded documents</h3>
+    <div id="documentsOut" class="meta">Loading documents...</div>
+    <button id="deleteDocumentsButton" onclick="deleteSelectedDocuments()" disabled>Delete selected</button>
+    <p id="documentsStatus" class="meta"></p>
   </div>
 
   <div class="panel">
@@ -42,6 +52,66 @@
   <script>
     let activeDocId = null;
 
+    async function loadDocuments() {
+      const container = document.getElementById("documentsOut");
+      try {
+        const res = await fetch("/api/documents");
+        if (!res.ok) throw new Error((await res.json()).detail || "Could not load documents.");
+        const documents = await res.json();
+        container.replaceChildren();
+        if (!documents.length) {
+          container.textContent = "No documents uploaded yet.";
+          document.getElementById("deleteDocumentsButton").disabled = true;
+          return;
+        }
+        for (const doc of documents) {
+          const row = document.createElement("label");
+          row.className = "document-row";
+          const checkbox = document.createElement("input");
+          checkbox.type = "checkbox";
+          checkbox.value = doc.document_id;
+          checkbox.addEventListener("change", updateDeleteButton);
+          const info = document.createElement("span");
+          info.className = "document-info";
+          info.textContent = `${doc.filename} — ${doc.status} (${doc.element_count} elements)`;
+          row.append(checkbox, info);
+          container.appendChild(row);
+        }
+        updateDeleteButton();
+      } catch (error) {
+        container.textContent = error.message;
+      }
+    }
+
+    function updateDeleteButton() {
+      document.getElementById("deleteDocumentsButton").disabled =
+        !document.querySelector("#documentsOut input:checked");
+    }
+
+    async function deleteSelectedDocuments() {
+      const ids = [...document.querySelectorAll("#documentsOut input:checked")].map(input => input.value);
+      if (!ids.length) return;
+      const button = document.getElementById("deleteDocumentsButton");
+      const status = document.getElementById("documentsStatus");
+      button.disabled = true;
+      status.textContent = `Deleting ${ids.length} document(s)...`;
+      try {
+        for (const id of ids) {
+          const res = await fetch(`/api/documents/${id}`, { method: "DELETE" });
+          if (!res.ok) {
+            const data = await res.json();
+            throw new Error(data.detail || `Could not delete ${id}.`);
+          }
+          if (activeDocId === id) activeDocId = null;
+        }
+        status.textContent = `Deleted ${ids.length} document(s).`;
+        await loadDocuments();
+      } catch (error) {
+        status.textContent = error.message;
+        await loadDocuments();
+      }
+    }
+
     async function ingest() {
       const f = document.getElementById("pdfFile").files[0];
       if (!f) return alert("Select a PDF.");
@@ -51,11 +121,13 @@
       const data = await res.json();
       activeDocId = data.document_id;
       document.getElementById("ingestStatus").textContent = `Doc ${activeDocId}: ${data.status}`;
+      await loadDocuments();
       const timer = setInterval(async () => {
         const r = await fetch(`/api/documents/${activeDocId}`);
         const st = await r.json();
         document.getElementById("ingestStatus").textContent =
           `Doc ${activeDocId}: ${st.status} (elements: ${st.element_count ?? 0})`;
+        await loadDocuments();
         if (st.status === "completed" || st.status === "failed") clearInterval(timer);
       }, 2000);
     }
@@ -90,6 +162,8 @@
       const data = await res.json();
       document.getElementById("evalOut").textContent = JSON.stringify(data.summary, null, 2);
     }
+
+    loadDocuments();
   </script>
 </body>
 </html>
