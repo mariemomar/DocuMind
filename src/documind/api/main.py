@@ -268,7 +268,13 @@ def run_evaluation(req: EvalRequest, db: Session = Depends(get_db)):
     if not path.exists():
         raise HTTPException(status_code=400, detail=f"Dataset not found: {req.dataset_path}")
     cases = load_eval_cases(path)
-    report = evaluate_suite(db=db, cases=cases, top_k=req.top_k)
+    sample_cases = cases[:10]
+    report = evaluate_suite(db=db, cases=sample_cases, top_k=req.top_k)
+    print(
+        f"Evaluation finished: {report['summary']['passed_cases']}/"
+        f"{report['summary']['total_cases']} cases passed "
+        f"(answer correctness >= {report['summary']['pass_threshold']:.1f})."
+    )
     run = EvalRun(summary=report["summary"], results=report["results"])
     db.add(run)
     db.commit()

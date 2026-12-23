@@ -23,6 +23,9 @@ def generate_multimodal_answer(
     question: str,
     elements: list[DocumentElement],
     image_asset_ids: list,
+    *,
+    max_context_chars: int = MAX_CONTEXT_CHARS,
+    max_images: int = MAX_IMAGES,
 ) -> tuple[str, list[str]]:
     context_parts = []
     for el in elements:
@@ -31,7 +34,7 @@ def generate_multimodal_answer(
         tag = f"[Page {el.page_number} | {el.element_type.upper()}]"
         context_parts.append(f"{tag}\n{el.content}")
 
-    selected_ids = image_asset_ids[:MAX_IMAGES] if any(
+    selected_ids = image_asset_ids[:max_images] if max_images > 0 and any(
         element.element_type == "diagram" for element in elements
     ) else []
     assets = (
@@ -43,8 +46,8 @@ def generate_multimodal_answer(
     ordered_assets = [asset_map[aid] for aid in selected_ids if aid in asset_map]
 
     retrieved_context = "\n\n".join(context_parts) if context_parts else "(No matching text context)"
-    if len(retrieved_context) > MAX_CONTEXT_CHARS:
-        retrieved_context = retrieved_context[:MAX_CONTEXT_CHARS] + "\n[Context shortened]"
+    if len(retrieved_context) > max_context_chars:
+        retrieved_context = retrieved_context[:max_context_chars] + "\n[Context shortened]"
     prompt_text = (
         "Answer the user's question accurately using the retrieved text, tables, and images.\n"
         "Include inline page citations like [Page X]. If the provided context does not contain the answer, state that clearly.\n\n"

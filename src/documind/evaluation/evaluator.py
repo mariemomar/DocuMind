@@ -7,6 +7,7 @@ from src.documind.ingestion.vlm_captioner import get_groq_client
 from src.documind.retrieval.hybrid_retriever import retrieve_multimodal
 
 JUDGE_MODEL = "openai/gpt-oss-120b"  
+PASS_THRESHOLD = 0.7
 
 
 def _judge_score(prompt: str) -> tuple[float, str]:
@@ -25,7 +26,8 @@ def evaluate_suite(db: Session, cases: list[EvalCase], top_k: int = 5) -> dict:
     per_case = []
     by_modality: dict[str, list[dict]] = defaultdict(list)
 
-    for case in cases:
+    total_cases = len(cases)
+    for case_number, case in enumerate(cases, start=1):
         retrieval = retrieve_multimodal(db, question=case.question, top_k=top_k)
         elements = retrieval["elements"]
         asset_ids = retrieval["image_asset_ids"]
@@ -41,7 +43,16 @@ def evaluate_suite(db: Session, cases: list[EvalCase], top_k: int = 5) -> dict:
                 mrr = 1.0 / rank
                 break
 
-        answer, _ = generate_multimodal_answer(db, case.question, elements, asset_ids)
+        # Evaluation sends many requests through the on-demand vision model.
+        # Keep both text and image input modest to stay under Groq's ITPM cap.
+        answer, _ = generate_multimodal_answer(
+            db,
+            case.question,
+            elements,
+            asset_ids,
+            max_context_chars=3000,
+            max_images=1,
+        )
         context_text = "\n\n".join(f"[Page {el.page_number}] {el.content}" for el in elements)
 
         rel_score, rel_reason = _judge_score(
@@ -78,6 +89,7 @@ def evaluate_suite(db: Session, cases: list[EvalCase], top_k: int = 5) -> dict:
         }
         per_case.append(record)
         by_modality[case.modality].append(record)
+        print(f"Evaluation progress: {case_number}/{total_cases} cases finished (case {case.id}).")
 
     def _agg(rows: list[dict]) -> dict:
         if not rows:
@@ -88,5 +100,8 @@ def evaluate_suite(db: Session, cases: list[EvalCase], top_k: int = 5) -> dict:
     summary = {
         "overall": _agg(per_case),
         "by_modality": {mod: _agg(rows) for mod, rows in by_modality.items()},
+        "passed_cases": sum(r["answer_correctness"] >= PASS_THRESHOLD for r in per_case),
+        "total_cases": total_cases,
+        "pass_threshold": PASS_THRESHOLD,
     }
     return {"summary": summary, "results": per_case}

@@ -25,7 +25,13 @@ def retrieve_multimodal(db: Session, question: str, document_id: str | None = No
             seen.add(element.image_asset_id)
             assets.append(element.image_asset_id)
     # Add the page image only when the matching page contains a visual element.
-    pages = {(e.document_id, e.page_number) for e in elements if e.element_type == "diagram"}
+
+    visual_types = {"diagram", "chart"}
+    pages = {
+            (e.document_id, e.page_number)
+            for e in elements
+            if e.element_type in visual_types
+        }
     for doc_id, page_no in pages:
         asset = db.query(ImageAsset).filter(ImageAsset.document_id == doc_id,
             ImageAsset.page_number == page_no, ImageAsset.asset_type == "full_page").first()
