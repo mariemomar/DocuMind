@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from src.documind.db.models import DocumentElement, ImageAsset
 from documind.ingestion.embed_text import embed_texts
 from src.documind.retrieval.qdrant_store import COLLECTION_NAME, get_qdrant
+from src.documind.retrieval.reranker import rerank
 
 
 def retrieve_multimodal(db: Session, question: str, document_id: str | None = None,
@@ -17,7 +18,13 @@ def retrieve_multimodal(db: Session, question: str, document_id: str | None = No
     ids = [str(hit.id) for hit in hits]
     by_id = {el.qdrant_point_id: el for el in db.query(DocumentElement)
         .filter(DocumentElement.qdrant_point_id.in_(ids)).all()} if ids else {}
-    elements = [by_id[pid] for pid in ids if pid in by_id][:top_k]
+    candidates = [by_id[pid] for pid in ids if pid in by_id]
+    ranked = rerank(
+        question=question,
+        documents=[element.content for element in candidates],
+        top_k=top_k,
+    )
+    elements = [candidates[result["index"]] for result in ranked]
     assets: list[UUID] = []
     seen = set()
     for element in elements:
