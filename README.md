@@ -59,6 +59,8 @@ Open <http://127.0.0.1:8000/> for the web UI or <http://127.0.0.1:8000/docs> for
 
 Uploads must have a `.pdf` filename. The original PDF, extracted image assets, and element metadata are stored in PostgreSQL. Text, tables, and figure descriptions are embedded and stored in Qdrant. Figure captioning is performed during ingestion; if the vision call fails, ingestion keeps the image and records a fallback description.
 
+Text embeddings are cached in PostgreSQL by SHA-256 hash of the extracted element text. Re-indexing unchanged content reuses its existing vector; changed text is embedded once and stored under its new hash. Byte-identical PDF uploads reuse the existing document record. Replacing a document invalidates its prior content cache entries and Qdrant vectors before indexing the new PDF.
+
 ## API
 
 ### `POST /api/ingest`
@@ -72,6 +74,10 @@ Multipart form upload with a `file` field containing a PDF. Returns:
 ### `GET /api/documents/{document_id}`
 
 Returns the filename, processing status, error message when present, and number of extracted elements.
+
+### `PUT /api/documents/{document_id}`
+
+Multipart form upload with a `file` field containing the replacement PDF. Returns the document ID and queued status. Uploading identical PDF bytes leaves the existing index intact and returns `unchanged: true`.
 
 ### `POST /api/query`
 

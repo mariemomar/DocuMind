@@ -59,3 +59,12 @@ class EvalRun(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     summary = Column(JSONB, nullable=False)
     results = Column(JSONB, nullable=False)
+
+
+class EmbeddingCache(Base):
+    """Persistent content-addressed cache for text embeddings."""
+
+    __tablename__ = "embedding_cache"
+
+    content_hash = Column(String(64), primary_key=True)
+    vector = Column(JSONB, nullable=False)

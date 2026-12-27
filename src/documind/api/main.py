@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from pathlib import Path
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Response, UploadFile
@@ -5,8 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from qdrant_client import models
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
-from src.documind.db.models import Base, Document, DocumentElement, EvalRun, ImageAsset
+from src.documind.db.models import Base, Document, DocumentElement, EmbeddingCache, EvalRun, ImageAsset
 from src.documind.db.session import SessionLocal, engine
 from src.documind.evaluation.sample_loader import load_eval_cases
 from src.documind.evaluation.evaluator import evaluate_suite
@@ -56,6 +58,7 @@ def process_document_job(doc_id: uuid.UUID) -> None:
         doc = db.query(Document).filter(Document.id == doc_id).first()
         if not doc:
             return
+        source_hash = hashlib.sha256(doc.pdf_bytes).hexdigest()
         doc.status = "processing"
         db.commit()
 
@@ -119,8 +122,36 @@ def process_document_job(doc_id: uuid.UUID) -> None:
             db.add(el)
             text_candidates.append((point_id, el))
 
-        dense_vectors = embed_texts([el.content for _, el in text_candidates])
-        for (point_id, el), vec in zip(text_candidates, dense_vectors):
+        # Reuse vectors for unchanged element text, including across documents.
+        content_hashes = {
+            point_id: hashlib.sha256(el.content.encode("utf-8")).hexdigest()
+            for point_id, el in text_candidates
+        }
+        cached_rows = (
+            db.query(EmbeddingCache)
+            .filter(EmbeddingCache.content_hash.in_(set(content_hashes.values())))
+            .all()
+        ) if content_hashes else []
+        vectors_by_hash = {row.content_hash: row.vector for row in cached_rows}
+        missing_by_hash = {}
+        for point_id, el in text_candidates:
+            digest = content_hashes[point_id]
+            if digest not in vectors_by_hash:
+                missing_by_hash.setdefault(digest, el.content)
+        if missing_by_hash:
+            new_vectors = embed_texts(list(missing_by_hash.values()))
+            cache_rows = []
+            for digest, vector in zip(missing_by_hash, new_vectors):
+                vectors_by_hash[digest] = vector
+                cache_rows.append({"content_hash": digest, "vector": vector})
+            db.execute(
+                pg_insert(EmbeddingCache)
+                .values(cache_rows)
+                .on_conflict_do_nothing(index_elements=["content_hash"])
+            )
+
+        for point_id, el in text_candidates:
+            vec = vectors_by_hash[content_hashes[point_id]]
             qdrant_points.append(
                 models.PointStruct(
                     id=point_id,
@@ -132,6 +163,13 @@ def process_document_job(doc_id: uuid.UUID) -> None:
                     },
                 )
             )
+
+        # An update may arrive while parsing/embedding is in progress. Discard
+        # this stale run so it cannot repopulate Qdrant with the old document.
+        db.expire(doc, ["pdf_bytes"])
+        if hashlib.sha256(doc.pdf_bytes).hexdigest() != source_hash:
+            db.rollback()
+            return
 
         if qdrant_points:
             qdrant.upsert(collection_name=COLLECTION_NAME, points=qdrant_points)
@@ -155,12 +193,73 @@ async def ingest_pdf(background_tasks: BackgroundTasks, file: UploadFile = File(
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
     pdf_bytes = await file.read()
+    # Reuse the existing indexed document for byte-identical uploads. The
+    # element-level embedding cache still handles partially changed documents.
+    existing = (
+        db.query(Document)
+        .filter(Document.pdf_bytes == pdf_bytes)
+        .order_by(Document.created_at.desc())
+        .first()
+    )
+    if existing:
+        return {
+            "document_id": str(existing.id),
+            "status": existing.status,
+            "reused": True,
+        }
     doc = Document(filename=file.filename, pdf_bytes=pdf_bytes, status="queued")
     db.add(doc)
     db.commit()
     db.refresh(doc)
     background_tasks.add_task(process_document_job, doc.id)
-    return {"document_id": str(doc.id), "status": doc.status}
+    return {"document_id": str(doc.id), "status": doc.status, "reused": False}
+
+
+@app.put("/api/documents/{doc_id}")
+async def update_document(
+    doc_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    pdf_bytes = await file.read()
+    if pdf_bytes == doc.pdf_bytes:
+        return {"document_id": str(doc.id), "status": doc.status, "unchanged": True}
+
+    old_hashes = {
+        hashlib.sha256(element.content.encode("utf-8")).hexdigest()
+        for element in doc.elements
+    }
+    try:
+        get_qdrant().delete(
+            collection_name=COLLECTION_NAME,
+            points_selector=models.FilterSelector(
+                filter=models.Filter(must=[
+                    models.FieldCondition(key="document_id", match=models.MatchValue(value=str(doc_id)))
+                ])
+            ),
+            wait=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not invalidate document vectors: {exc}") from exc
+
+    if old_hashes:
+        db.query(EmbeddingCache).filter(EmbeddingCache.content_hash.in_(old_hashes)).delete(synchronize_session=False)
+    doc.elements.clear()
+    doc.assets.clear()
+    doc.filename = file.filename
+    doc.pdf_bytes = pdf_bytes
+    doc.status = "queued"
+    doc.error_message = None
+    db.commit()
+    background_tasks.add_task(process_document_job, doc.id)
+    return {"document_id": str(doc.id), "status": doc.status, "unchanged": False}
 
 
 @app.get("/api/documents")
